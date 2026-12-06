@@ -42,6 +42,8 @@ library(zoo)
 library(lmtest)
 library(sandwich)
 library(PerformanceAnalytics)
+library(sqldf)
+library(tseries)
 
 flextable::set_flextable_defaults(
   post_process_html = function(ft) {
@@ -86,3 +88,165 @@ research_flextable <- function(x) {
     autofit()
 }
 ```
+
+CSV importing
+
+```{r import}
+BPI_returns <- read_csv("BPI_returns.csv") |>
+  select(1:2) |>
+  setNames(c("date", "log_returns")) |>
+  mutate(date = as.character(mdy(date)))
+
+EW_returns <- read_csv("EW_returns.csv") |>
+  select(1:2) |>
+  setNames(c("date", "log_returns")) |>
+  mutate(date = as.character(mdy(date)))
+
+colnames(BPI_returns)
+colnames(EW_returns)
+
+```
+
+Inner join on date
+
+
+```{r join}
+joined <- sqldf("
+  SELECT BPI_returns.date, 
+         BPI_returns.log_returns AS log_returns_BPI, 
+         EW_returns.log_returns AS log_returns_EW
+  FROM BPI_returns
+  INNER JOIN EW_returns
+  ON BPI_returns.date = EW_returns.date
+  ORDER BY BPI_returns.date
+")
+
+head(joined)
+nrow(joined)
+dim(joined)
+view(joined)
+```
+```{r}
+# Count NAs per column
+joined |>
+  summarise(across(everything(), ~ sum(is.na(.x))))
+
+joined <- joined |>
+  drop_na()
+```
+```{r}
+joined <- joined |> mutate(date = ymd(date))
+series <- list(BPI = joined$log_returns_BPI, EW = joined$log_returns_EW)
+```
+
+Log return plots
+```{r plot}
+joined |>
+  pivot_longer(-date, names_to = "series", values_to = "log_return") |>
+  mutate(series = recode(series, log_returns_BPI = "BPI", log_returns_EW = "EW")) |>
+  ggplot(color = "blue", aes(date, log_return)) +
+  geom_line(linewidth = 0.3, color = "blue") +
+  facet_wrap(~series, ncol = 1) +
+  labs(x = NULL, y = "Log return")
+```
+
+```{r}
+joined_stats <- joined |>
+  mutate(date = as.Date(date))
+
+descriptive_table_joined <- tibble(
+  Statistic = c(
+    "Mean",
+    "Median",
+    "Trimmed Mean",
+    "Standard Deviation",
+    "Variance",
+    "Minimum",
+    "Q1",
+    "Q3",
+    "Maximum",
+    "Range",
+    "Interquartile Range",
+    "Coefficient of Variation",
+    "Skewness",
+    "Kurtosis",
+    "Observations"
+  ),
+  
+  BPI_Log_Returns = c(
+    mean(joined_stats$log_returns_BPI, na.rm = TRUE),
+    median(joined_stats$log_returns_BPI, na.rm = TRUE),
+    mean(joined_stats$log_returns_BPI, trim = 0.05, na.rm = TRUE),
+    sd(joined_stats$log_returns_BPI, na.rm = TRUE),
+    var(joined_stats$log_returns_BPI, na.rm = TRUE),
+    min(joined_stats$log_returns_BPI, na.rm = TRUE),
+    quantile(joined_stats$log_returns_BPI, 0.25, na.rm = TRUE),
+    quantile(joined_stats$log_returns_BPI, 0.75, na.rm = TRUE),
+    max(joined_stats$log_returns_BPI, na.rm = TRUE),
+    diff(range(joined_stats$log_returns_BPI, na.rm = TRUE)),
+    IQR(joined_stats$log_returns_BPI, na.rm = TRUE),
+    sd(joined_stats$log_returns_BPI, na.rm = TRUE) / mean(joined_stats$log_returns_BPI, na.rm = TRUE),
+    skewness(joined_stats$log_returns_BPI, na.rm = TRUE),
+    kurtosis(joined_stats$log_returns_BPI, na.rm = TRUE),
+    sum(!is.na(joined_stats$log_returns_BPI))
+  ),
+  
+  EW_Log_Returns = c(
+    mean(joined_stats$log_returns_EW, na.rm = TRUE),
+    median(joined_stats$log_returns_EW, na.rm = TRUE),
+    mean(joined_stats$log_returns_EW, trim = 0.05, na.rm = TRUE),
+    sd(joined_stats$log_returns_EW, na.rm = TRUE),
+    var(joined_stats$log_returns_EW, na.rm = TRUE),
+    min(joined_stats$log_returns_EW, na.rm = TRUE),
+    quantile(joined_stats$log_returns_EW, 0.25, na.rm = TRUE),
+    quantile(joined_stats$log_returns_EW, 0.75, na.rm = TRUE),
+    max(joined_stats$log_returns_EW, na.rm = TRUE),
+    diff(range(joined_stats$log_returns_EW, na.rm = TRUE)),
+    IQR(joined_stats$log_returns_EW, na.rm = TRUE),
+    sd(joined_stats$log_returns_EW, na.rm = TRUE) / mean(joined_stats$log_returns_EW, na.rm = TRUE),
+    skewness(joined_stats$log_returns_EW, na.rm = TRUE),
+    kurtosis(joined_stats$log_returns_EW, na.rm = TRUE),
+    sum(!is.na(joined_stats$log_returns_EW))
+  )
+)
+
+# Print the table using the custom research_flextable function defined in your YAML
+descriptive_table_joined |>
+  research_flextable()
+```
+
+
+## Stationarity tests
+
+- **ADF:** H0 = unit root (non-stationary). Reject H0 if p < 0.05.
+- **KPSS:** H0 = level stationary. Reject H0 if p < 0.05.
+
+```{r stationarity}
+stat_tests <- map_dfr(series, \(x) {
+  adf  <- adf.test(x)
+  kpss <- kpss.test(x, null = "Level")
+  tibble(
+    ADF_stat = unname(adf$statistic),  ADF_p = adf$p.value,
+    KPSS_stat = unname(kpss$statistic), KPSS_p = kpss$p.value
+  )
+}, .id = "Series")
+
+cobalt_kable(stat_tests)
+```
+
+
+ARIMA MODELLING
+
+GARCH MODELLING
+
+COMPARATIVE ANALYSIS
+
+
+
+
+
+
+
+
+
+
