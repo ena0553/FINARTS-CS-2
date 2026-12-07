@@ -45,6 +45,15 @@ library(PerformanceAnalytics)
 library(sqldf)
 library(tseries)
 
+# ARIMA section packages; installed automatically if missing
+for (pkg in c("forecast", "FinTS")) {
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    install.packages(pkg, repos = "https://cloud.r-project.org")
+  }
+}
+library(forecast)
+library(FinTS)
+
 flextable::set_flextable_defaults(
   post_process_html = function(ft) {
     flextable::set_table_properties(
@@ -235,7 +244,149 @@ cobalt_kable(stat_tests)
 ```
 
 
-ARIMA MODELLING
+
+## ARIMA MODELLING
+
+### A. Identify candidate models
+
+```{r arima-acf, fig.height=6}
+# ylim zooms in so the small spikes are visible (the lag-0 bar is always 1)
+par(mfrow = c(2, 2))
+for (nm in names(series)) {
+  acf(series[[nm]], lag.max = 20, ylim = c(-0.15, 0.15), main = paste(nm, "- ACF"))
+  pacf(series[[nm]], lag.max = 20, ylim = c(-0.15, 0.15), main = paste(nm, "- PACF"))
+}
+par(mfrow = c(1, 1))
+```
+
+- **p, d, q:** p = AR lags (from the PACF), d = number of differences needed for stationarity, q = MA lags (from the ACF).
+- **d = 0:** log returns are already differenced log prices, and ADF/KPSS show they are stationary.
+- **BPI:** main spikes at lags 1–2 in the ACF and lags 1–3 in the PACF. Expected **ARIMA(0,0,2)**; alternatives ARIMA(1,0,1) and ARIMA(3,0,0).
+- **EW:** main spike at lag 1 (≈ +0.05) in both. Expected **ARIMA(1,0,0)**; alternatives MA(1) and white noise.
+
+### B. Estimate and select the final model
+
+Candidates are compared on AIC, BIC and the residual Ljung–Box p-value (10 lags).
+
+```{r arima-candidates}
+# Orders around the ACF/PACF suggestion; d = 0 throughout
+orders <- list(
+  c(0, 0, 0), c(1, 0, 0), c(0, 0, 1), c(1, 0, 1),
+  c(2, 0, 0), c(0, 0, 2), c(3, 0, 0), c(0, 0, 3)
+)
+
+candidates <- map_dfr(names(series), \(nm) {
+  map_dfr(orders, \(o) {
+    fit <- forecast::Arima(series[[nm]], order = o, include.mean = TRUE)
+    tibble(
+      Series = nm,
+      Model  = sprintf("ARIMA(%d,%d,%d)", o[1], o[2], o[3]),
+      AIC    = fit$aic,
+      BIC    = fit$bic,
+      # fitdf removes the estimated ARMA terms from the test's degrees of freedom
+      LB10_p = Box.test(residuals(fit), lag = 10, type = "Ljung-Box", fitdf = o[1] + o[3])$p.value
+    )
+  })
+})
+
+cobalt_kable(candidates, digits = 3)
+```
+
+**Automated search over all orders up to ARIMA(3,0,3)**
+
+```{r arima-auto-search}
+# Checks that no order outside the candidate list does better
+auto_search <- expand_grid(Series = names(series), IC = c("AICc", "BIC")) |>
+  mutate(Best = map2_chr(Series, IC, \(nm, ic) {
+    fit <- forecast::auto.arima(
+      series[[nm]],
+      d = 0,                  # no further differencing of returns
+      max.p = 3,
+      max.q = 3,
+      max.order = 6,          # allow p + q = 6 so ARIMA(3,0,3) is included
+      seasonal = FALSE,
+      stepwise = FALSE,       # fit every order instead of a stepwise path
+      approximation = FALSE,  # exact likelihood
+      ic = tolower(ic)
+    )
+    as.character(fit)
+  }))
+
+auto_search |>
+  pivot_wider(names_from = IC, values_from = Best, names_prefix = "Best_") |>
+  cobalt_kable()
+```
+
+The full search drops the insignificant mean but picks the same orders as the candidate table: AIC/AICc prefers AR(3) for BPI and AR(1) for EW, while BIC prefers ARMA(1,1) and white noise. The criteria disagree, so the final choice also weighs coefficient significance, Ljung–Box results, robustness and financial reasoning.
+
+**Selected models**
+
+```{r arima-final}
+final_models <- list(
+  BPI = forecast::Arima(series$BPI, order = c(0, 0, 2), include.mean = TRUE),
+  EW  = forecast::Arima(series$EW,  order = c(0, 0, 0), include.mean = TRUE)
+)
+
+candidates |>
+  filter((Series == "BPI" & Model == "ARIMA(0,0,2)") |
+         (Series == "EW"  & Model == "ARIMA(0,0,0)")) |>
+  cobalt_kable(digits = 3)
+
+map_dfr(final_models, \(fit) tidy(coeftest(fit)), .id = "Series") |>
+  cobalt_kable(digits = 5)
+```
+
+**EW AR(1): full sample vs 26 and 29 Feb 2016 set to the mean**
+
+```{r arima-ew-outlier}
+# Replace the two Feb-2016 crash days with the mean of the other days
+ew_adj <- series$EW
+feb16  <- joined$date %in% as.Date(c("2016-02-26", "2016-02-29"))
+ew_adj[feb16] <- mean(ew_adj[!feb16])
+
+list(Original = series$EW, Adjusted = ew_adj) |>
+  map_dfr(\(x) {
+    fit <- forecast::Arima(x, order = c(1, 0, 0), include.mean = TRUE)
+    tidy(coeftest(fit))
+  }, .id = "Sample") |>
+  cobalt_kable(digits = 5)
+```
+
+- **BPI: ARIMA(0,0,2).** AR(1) and MA(1) leave autocorrelation. AR(3) and MA(3) gain under 2 AIC points but are 4–6 worse on BIC. MA(2) ties ARMA(1,1) on AIC and BIC (≈ 0.1 apart) and is chosen because it matches Part A and avoids partly cancelling AR/MA terms. ma1 ≈ −0.12 and ma2 ≈ −0.06 are significant; short-lived negative autocorrelation fits bid–ask bounce.
+- **EW: ARIMA(0,0,0)**, a departure from Part A. AR(1) wins AIC (ar1 ≈ 0.052, p ≈ 0.01), but BIC prefers white noise, and ar1 falls to ≈ 0.002 (p ≈ 0.93) once the two Feb-2016 crash days (log returns −0.42 and −0.10 on 26 and 29 Feb) are set to the mean. White noise is the parsimonious choice, with AR(1) a plausible alternative; any predictability is weak, in line with weak-form efficiency.
+- Intercepts are insignificant for both.
+
+### C. Evaluate residuals and model adequacy
+
+```{r arima-checkresiduals, fig.height=5}
+# Residual plot, residual ACF and histogram, plus a Ljung–Box test (df adjusted for ARMA terms)
+for (nm in names(final_models)) {
+  forecast::checkresiduals(final_models[[nm]], lag = 10)
+}
+```
+
+```{r arima-diagnostics}
+diagnostics <- map_dfr(final_models, \(fit) {
+  e <- residuals(fit)
+  tibble(
+    ARCH_LM_p = FinTS::ArchTest(e, lags = 12)$p.value,
+    # |residuals| is less sensitive than squared residuals to EW's single extreme day
+    LB_abs_p  = Box.test(abs(e), lag = 10, type = "Ljung-Box")$p.value,
+    JB_p      = jarque.bera.test(e)$p.value
+  )
+}, .id = "Series")
+
+cobalt_kable(diagnostics, digits = 4)
+```
+
+- **Serial correlation:** residual ACFs show only isolated marginal spikes (EW's lag-1 spike is the Feb-2016 effect from Part B), and Ljung–Box does not reject at 5% (BPI p = 0.349; EW borderline, p = 0.066).
+- **Non-normality:** the histograms are more peaked with fatter tails than the normal curve, and Jarque–Bera rejects for both. EW has a −0.42 log return (≈ −35%) on 26 Feb 2016.
+- **Changing variance:** volatility clusters in the residual plots, most visibly in March 2020 (around observation 1,020). The ARCH-LM test rejects for BPI but not EW; LB on absolute residuals, less sensitive to EW's extreme day, rejects for both.
+- **Conclusion:** both models capture the conditional mean, but the residuals are fat-tailed and show volatility clustering consistent with ARCH effects. ARIMA assumes constant variance, so a GARCH-type model is justified, with the direct ARCH evidence strongest for BPI.
+
+
+
+
 
 GARCH MODELLING
 
