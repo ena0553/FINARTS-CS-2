@@ -46,13 +46,14 @@ library(sqldf)
 library(tseries)
 
 # ARIMA section packages; installed automatically if missing
-for (pkg in c("forecast", "FinTS")) {
+for (pkg in c("forecast", "FinTS", "rugarch")) {
   if (!requireNamespace(pkg, quietly = TRUE)) {
     install.packages(pkg, repos = "https://cloud.r-project.org")
   }
 }
 library(forecast)
 library(FinTS)
+library(rugarch)
 
 flextable::set_flextable_defaults(
   post_process_html = function(ft) {
@@ -388,7 +389,307 @@ cobalt_kable(diagnostics, digits = 4)
 
 
 
-GARCH MODELLING
+## GARCH MODELLING
+
+### A. Investigate ARCH effects
+
+We check the ARIMA residuals from Part II for volatility clustering. Squaring the residuals shows how big each shock is, positive or negative. If volatility clusters, large squared residuals appear in groups and their ACF has significant positive spikes.
+
+```{r garch-sq-resid, fig.height=6}
+# squared residuals (top row), ACF of squared residuals (bottom row)
+arima_resid <- map(final_models, \(fit) as.numeric(residuals(fit)))
+
+par(mfrow = c(2, 2))
+for (nm in names(arima_resid)) {
+  plot(joined$date, arima_resid[[nm]]^2, type = "l", col = "blue",
+       main = paste(nm, "- squared ARIMA residuals"),
+       xlab = "Date", ylab = "Squared residual")
+}
+for (nm in names(arima_resid)) {
+  acf(arima_resid[[nm]]^2, lag.max = 30, main = paste(nm, "- ACF of squared residuals"))
+}
+par(mfrow = c(1, 1))
+```
+
+**ARCH-LM test** (12 lags) on the ARIMA residuals:
+
+- **H0:** no ARCH effects (conditional variance is constant).
+- **H1:** ARCH effects are present.
+- Reject H0 if p < 0.05.
+
+EW's −0.42 log return on 26 Feb 2016 is very large once squared, so we also run the test on EW with the two Feb-2016 crash days set to the mean, like in Part II-B.
+
+```{r garch-archlm}
+ew_resid_adj <- arima_resid$EW
+ew_resid_adj[feb16] <- mean(ew_resid_adj[!feb16])
+
+arch_inputs <- list(
+  "BPI"                         = arima_resid$BPI,
+  "EW"                          = arima_resid$EW,
+  "EW (Feb-2016 days adjusted)" = ew_resid_adj
+)
+
+arch_lm <- map_dfr(arch_inputs, \(e) {
+  t <- FinTS::ArchTest(e, lags = 12)
+  tibble(LM_stat = unname(t$statistic), df = 12, p_value = t$p.value)
+}, .id = "Series") |>
+  mutate(Decision = if_else(p_value < 0.05, "Reject H0: ARCH effects", "Fail to reject H0"))
+
+cobalt_kable(arch_lm, digits = 4)
+```
+
+- **BPI:** the test rejects H0 (p < 0.001). Large squared residuals cluster in 2016, March 2020 and 2022.
+- **EW:** the test does not reject on the original residuals (p ≈ 0.50). This is because of the Feb-2016 crash: one very large squared residual followed by normal days hides the pattern. After adjusting those two days, the test rejects (p < 0.001). This agrees with the Ljung–Box test on absolute residuals in Part II-C and with the clustering seen around March 2020.
+- **Conclusion:** both banks show volatility clustering, so we model the conditional variance with GARCH-family models.
+
+### B. Estimate and compare GARCH-family models
+
+**Specification**
+
+- **Mean equation:** same as the selected ARIMA models. BPI uses ARMA(0,2) with a constant and EW uses a constant only.
+
+$$
+\text{BPI: } r_t = \mu + \varepsilon_t + \theta_1\varepsilon_{t-1} + \theta_2\varepsilon_{t-2}, \qquad
+\text{EW: } r_t = \mu + \varepsilon_t, \qquad \varepsilon_t = \sigma_t z_t
+$$
+
+- **Variance equations, all (1,1):**
+
+$$
+\begin{aligned}
+&\textbf{sGARCH:} && \sigma_t^2 = \omega + \alpha_1\varepsilon_{t-1}^2 + \beta_1\sigma_{t-1}^2\\
+&\textbf{eGARCH:} && \ln\sigma_t^2 = \omega + \alpha_1 z_{t-1} + \gamma_1\left(|z_{t-1}| - E|z_{t-1}|\right) + \beta_1\ln\sigma_{t-1}^2\\
+&\textbf{GJR-GARCH:} && \sigma_t^2 = \omega + (\alpha_1 + \gamma_1 I_{t-1})\varepsilon_{t-1}^2 + \beta_1\sigma_{t-1}^2,\quad I_{t-1}=1 \text{ if } \varepsilon_{t-1}<0
+\end{aligned}
+$$
+
+- **Error distributions:** normal (`norm`) and skewed Student-t (`sstd`). The sstd has a **shape** parameter (lower means fatter tails) and a **skew** parameter (1 = symmetric).
+- **Models compared:** sGARCH-norm, sGARCH-sstd, eGARCH-sstd and GJR-GARCH-sstd. We fit both eGARCH and GJR to check if the asymmetry result holds in both.
+- **Reading the parameters:**
+  - Persistence = α₁ + β₁ for sGARCH, α₁ + β₁ + γ₁/2 for GJR, and β₁ for eGARCH. Values close to 1 mean volatility shocks last long.
+  - In eGARCH, **α₁ is the sign effect**. α₁ < 0 means negative shocks raise volatility more than positive ones (leverage effect).
+  - In eGARCH, **γ₁ is the size effect**. γ₁ > 0 means large shocks of either sign raise volatility.
+  - Half-life = ln(0.5) / ln(persistence), the number of days for a volatility shock to fall by half.
+
+```{r garch-fit}
+# use the same ARMA orders as the final ARIMA models
+mean_orders <- map(final_models, \(fit) forecast::arimaorder(fit)[c("p", "q")])
+
+garch_specs <- tribble(
+  ~Model,            ~vmodel,    ~dist,
+  "sGARCH-norm",     "sGARCH",   "norm",
+  "sGARCH-sstd",     "sGARCH",   "sstd",
+  "eGARCH-sstd",     "eGARCH",   "sstd",
+  "GJR-GARCH-sstd",  "gjrGARCH", "sstd"
+)
+
+make_spec <- function(nm, vmodel, dist) {
+  ugarchspec(
+    variance.model     = list(model = vmodel, garchOrder = c(1, 1)),
+    mean.model         = list(armaOrder = unname(mean_orders[[nm]]), include.mean = TRUE),
+    distribution.model = dist
+  )
+}
+
+# fit the 4 models for each bank; solver = "hybrid" switches solvers if one fails
+garch_fits <- map(set_names(names(series)), \(nm) {
+  pmap(garch_specs, \(Model, vmodel, dist) {
+    ugarchfit(make_spec(nm, vmodel, dist), data = series[[nm]], solver = "hybrid")
+  }) |> set_names(garch_specs$Model)
+})
+```
+
+**Model comparison table**
+
+```{r garch-compare}
+# fit statistics, persistence, long-run volatility and quick diagnostics per model
+garch_compare <- imap_dfr(garch_fits, \(fits, nm) {
+  imap_dfr(fits, \(f, model) {
+    z    <- as.numeric(residuals(f, standardize = TRUE))
+    pers <- persistence(f)
+    tibble(
+      Series      = nm,
+      Model       = model,
+      Converged   = convergence(f) == 0,
+      LogLik      = likelihood(f),
+      AIC         = infocriteria(f)[1],
+      BIC         = infocriteria(f)[2],
+      Persistence = pers,
+      HalfLife_d  = log(0.5) / log(pers),
+      LR_vol      = sqrt(uncvariance(f)),
+      LB_z2_p     = Box.test(z^2, lag = 10, type = "Ljung-Box")$p.value,
+      Nyblom_ok   = nyblom(f)$JointStat < nyblom(f)$JointCritical[2]
+    )
+  })
+})
+
+cobalt_kable(garch_compare, digits = 4)
+```
+
+`LR_vol` is the model's long-run daily volatility. `Nyblom_ok` is TRUE if the Nyblom parameter stability test does not reject at 5%.
+
+**Parameter estimates (robust standard errors)**
+
+```{r garch-coefs}
+garch_coefs <- imap_dfr(garch_fits, \(fits, nm) {
+  imap_dfr(fits, \(f, model) {
+    m <- f@fit$robust.matcoef
+    tibble(Series = nm, Model = model, Parameter = rownames(m),
+           Estimate = m[, 1], Robust_SE = m[, 2], p_value = m[, 4])
+  })
+})
+
+garch_coefs |>
+  filter(!Parameter %in% c("mu", "ma1", "ma2")) |>
+  mutate(Sig = case_when(p_value < 0.01 ~ "***", p_value < 0.05 ~ "**",
+                         p_value < 0.10 ~ "*", TRUE ~ "")) |>
+  cobalt_kable(digits = 4)
+```
+
+The mean terms (mu, ma1, ma2) are close to the Part II estimates. BPI's ma1 ≈ −0.15 and ma2 ≈ −0.08 are still significant, and mu is still insignificant for both.
+
+**Comparison and interpretation**
+
+- **Convergence:** all eight models converged.
+- **Error distribution:** changing from normal to sstd lowers AIC by about 0.08 for BPI and 0.37 for EW, the biggest improvement among the models. The shape estimates (≈ 4.3 for BPI, ≈ 2.8 for EW) are low, which means fat tails, especially for EW. Skew is ≈ 1.02 to 1.05, so the errors are almost symmetric.
+- **Information criteria:** for BPI, eGARCH-sstd has the lowest AIC and BIC. For EW, sGARCH-sstd and GJR-GARCH-sstd have the lowest AIC and BIC, and eGARCH-sstd is about 0.008 higher on AIC.
+- **Persistence:** sGARCH-sstd and GJR-GARCH-sstd have persistence ≈ 0.999 for both banks, which is almost IGARCH (shocks almost never fade). Because of this, their long-run volatility is unrealistic: ≈ 4% per day for BPI and ≈ 15% to 20% per day for EW, while the actual sample standard deviations are only about 1.8% and 1.9%. Their 30-day forecasts also keep going up. eGARCH-sstd has persistence ≈ 0.987 (BPI) and ≈ 0.883 (EW), and long-run volatility of ≈ 1.87% and ≈ 1.81% per day, close to the sample values.
+- **Parameter stability:** the Nyblom test rejects stability for all models. This is not surprising for a ten-year sample that includes COVID-19. For BPI, the eGARCH statistic (≈ 2.33) is just at the 5% critical value (2.32), much lower than sGARCH-sstd (≈ 57) and GJR (≈ 64), so eGARCH is the most stable.
+- **Asymmetry (eGARCH):**
+  - **BPI:** α₁ ≈ −0.035 (p ≈ 0.02) is negative and significant, so bad news raises next-day volatility more than good news of the same size (leverage effect). γ₁ ≈ 0.12 (p ≈ 0.001), so bigger shocks raise volatility more. GJR gives the same direction (γ₁ ≈ 0.04, p ≈ 0.08), so the leverage effect is there but not very strong.
+  - **EW:** α₁ ≈ 0.08 is not significant (p ≈ 0.11) and the GJR γ₁ is also insignificant, so there is no leverage effect. γ₁ ≈ 0.31 (p < 0.001) is large, so EW volatility reacts strongly to big moves in either direction.
+- **Persistence (eGARCH):** BPI's β₁ ≈ 0.987 gives a half-life of about 53 trading days (around two and a half months). EW's β₁ ≈ 0.883 gives a half-life of about 6 days, so EW volatility jumps on big moves but goes back down quickly.
+
+**Selected model: eGARCH(1,1) with skewed Student-t errors for both banks.**
+
+- **BPI:** lowest AIC and BIC, significant sign and size terms, persistence below 1, a realistic long-run volatility, and the most stable parameters.
+- **EW:** eGARCH-sstd does not have the lowest AIC. sGARCH-sstd is slightly better on AIC, but its persistence is almost 1, its long-run volatility is unrealistic, and its forecast keeps rising, so it would give a misleading 30-day forecast. eGARCH-sstd has persistence below 1, a realistic long-run volatility, fat-tailed errors, and passes the residual checks in Part C. Using the same model for both banks also makes them easier to compare.
+
+```{r garch-ew-robust}
+# refit the top two EW models with the Feb-2016 crash days adjusted
+ew_robust <- map_dfr(c("sGARCH-sstd", "eGARCH-sstd"), \(model) {
+  s <- garch_specs[garch_specs$Model == model, ]
+  f <- ugarchfit(make_spec("EW", s$vmodel, s$dist), data = ew_adj, solver = "hybrid")
+  z <- as.numeric(residuals(f, standardize = TRUE))
+  tibble(Model = model, AIC = infocriteria(f)[1], Persistence = persistence(f),
+         LR_vol = sqrt(uncvariance(f)), shape = coef(f)["shape"],
+         LB_z2_p = Box.test(z^2, lag = 10, type = "Ljung-Box")$p.value)
+})
+
+cobalt_kable(ew_robust, digits = 4)
+```
+
+With the Feb-2016 days adjusted, sGARCH-sstd still has persistence ≈ 0.999 and long-run volatility ≈ 14% per day, while eGARCH-sstd stays below 1 with a realistic long-run level. So choosing eGARCH for EW is not because of the outlier. The Ljung–Box test on its squared standardized residuals also passes here (p ≈ 0.07).
+
+```{r garch-final}
+final_garch <- map(garch_fits, \(fits) fits[["eGARCH-sstd"]])
+
+# fitted conditional volatility from the final models
+imap_dfr(final_garch, \(f, nm) tibble(date = joined$date, sigma = as.numeric(sigma(f)), Series = nm)) |>
+  ggplot(aes(date, sigma)) +
+  geom_line(linewidth = 0.3, color = "blue") +
+  facet_wrap(~Series, ncol = 1) +
+  scale_y_continuous(labels = percent_format(accuracy = 0.1)) +
+  labs(title = "Estimated conditional daily volatility, eGARCH(1,1)-sstd",
+       subtitle = "Jan 2016 to Dec 2025", x = NULL, y = "Conditional SD (daily)")
+```
+
+Volatility spikes in Feb 2016 (EW), March 2020 (both banks, COVID-19 lockdown) and late 2022, then goes back down. BPI's volatility comes down slowly after each spike, while EW's spikes are sharper and shorter, which matches their half-lives.
+
+### C. Check diagnostics and forecast volatility
+
+**Diagnostics on standardized residuals** (z = ε / σ). For a good model, z should have no autocorrelation, z² should have no ARCH effects left, and the sign bias test should not reject.
+
+```{r garch-diagnostics}
+garch_diag <- imap_dfr(final_garch, \(f, nm) {
+  z  <- as.numeric(residuals(f, standardize = TRUE))
+  sb <- signbias(f)
+  tibble(
+    Series        = nm,
+    LB_z_10_p     = Box.test(z,   lag = 10, type = "Ljung-Box", fitdf = sum(mean_orders[[nm]]))$p.value,
+    LB_z2_10_p    = Box.test(z^2, lag = 10, type = "Ljung-Box")$p.value,
+    ARCH_LM_12_p  = FinTS::ArchTest(z, lags = 12)$p.value,
+    SignBias_joint_p = sb["Joint Effect", "prob"]
+  )
+})
+
+cobalt_kable(garch_diag, digits = 4)
+```
+
+```{r garch-diag-acf, fig.height=6}
+par(mfrow = c(2, 2))
+for (nm in names(final_garch)) {
+  z <- as.numeric(residuals(final_garch[[nm]], standardize = TRUE))
+  acf(z,   lag.max = 30, ylim = c(-0.1, 0.1), main = paste(nm, "- ACF of z"))
+  acf(z^2, lag.max = 30, ylim = c(-0.1, 0.1), main = paste(nm, "- ACF of z squared"))
+}
+par(mfrow = c(1, 1))
+```
+
+- **Serial correlation:** Ljung–Box on z does not reject for both banks (BPI p ≈ 0.19, EW p ≈ 0.63).
+- **Remaining ARCH effects:** Ljung–Box on z² and the ARCH-LM test on z do not reject for both banks, so eGARCH captured the volatility clustering from Part A. EW's p-values of 1.00 are affected by the Feb-2016 outlier (same issue as Part A), but the adjusted-sample check above also passes (p ≈ 0.07).
+- **Asymmetry:** the joint sign bias test does not reject for EW. For BPI it is borderline (p ≈ 0.04, mostly from positive sign bias), so the model may not fully capture how positive shocks affect volatility. GJR-GARCH-sstd passes this test for BPI, but we did not choose it because of its near-1 persistence and unstable parameters, so we treat this as a minor limitation.
+- **Distribution:** the shape parameters are significant, which supports using fat-tailed errors.
+- **Conclusion:** eGARCH(1,1)-sstd is adequate for both banks.
+
+**30-trading-day volatility forecast**
+
+The forecast shows the expected standard deviation (σ) of daily log returns for the next 30 trading days after 29 Dec 2025, the last date in the data. It tells how big daily price moves are expected to be, not whether prices go up or down. Annualized volatility = daily σ × √252.
+
+```{r garch-forecast}
+h_vol <- 30
+
+vol_fc <- imap_dfr(final_garch, \(f, nm) {
+  fc <- ugarchforecast(f, n.ahead = h_vol)
+  tibble(Series = nm, Day = 1:h_vol, Daily_sigma = as.numeric(sigma(fc)))
+}) |>
+  mutate(Annualized = Daily_sigma * sqrt(252))
+
+# show selected forecast days, then a summary per bank
+vol_fc |>
+  filter(Day %in% c(1, 5, 10, 15, 20, 25, 30)) |>
+  select(Series, Day, Daily_sigma) |>
+  pivot_wider(names_from = Series, values_from = Daily_sigma, names_prefix = "Daily_sigma_") |>
+  mutate(across(-Day, ~ percent(.x, accuracy = 0.01))) |>
+  cobalt_kable()
+
+imap_dfr(final_garch, \(f, nm) {
+  s <- filter(vol_fc, Series == nm)
+  tibble(
+    Series           = nm,
+    Last_insample    = percent(tail(as.numeric(sigma(f)), 1), accuracy = 0.01),
+    Day1             = percent(s$Daily_sigma[1],  accuracy = 0.01),
+    Day30            = percent(s$Daily_sigma[30], accuracy = 0.01),
+    Long_run         = percent(sqrt(uncvariance(f)), accuracy = 0.01),
+    Avg_30d_annual   = percent(mean(s$Annualized), accuracy = 0.1),
+    Cum_30d_sigma    = percent(sqrt(sum(s$Daily_sigma^2)), accuracy = 0.1)
+  )
+}) |>
+  cobalt_kable()
+```
+
+```{r garch-forecast-plot}
+# last 120 fitted days plus the 30-day forecast
+recent <- imap_dfr(final_garch, \(f, nm) {
+  tibble(Series = nm, Day = -119:0, Daily_sigma = tail(as.numeric(sigma(f)), 120), Type = "Fitted")
+})
+
+bind_rows(recent, mutate(vol_fc, Type = "Forecast")) |>
+  ggplot(aes(Day, Daily_sigma, color = Series, linetype = Type)) +
+  geom_line(linewidth = 0.6) +
+  geom_vline(xintercept = 0, linetype = "dotted") +
+  scale_y_continuous(labels = percent_format(accuracy = 0.1)) +
+  labs(title = "Fitted and 30-day-ahead forecast daily volatility, eGARCH(1,1)-sstd",
+       subtitle = "Day 0 = 29 Dec 2025 (last observation)",
+       x = "Trading days relative to last observation", y = "Conditional SD (daily)",
+       color = "Bank", linetype = NULL)
+```
+
+- **Pattern:** at the end of 2025, fitted daily volatility was ≈ 1.90% for BPI and ≈ 1.24% for EW. Both forecasts slowly move toward each bank's long-run level (≈ 1.87% BPI, ≈ 1.81% EW). BPI starts at ≈ 2.05% on day 1 and slowly decreases because of its high persistence. EW starts lower at ≈ 1.51% and increases, reaching its long-run level faster because its shocks fade quickly.
+- **Comparison:** BPI is expected to be more volatile than EW over the 30 days, but the gap gets smaller as both get closer to their long-run levels. The average annualized volatility is ≈ 32% for BPI and ≈ 27% for EW, and the total 30-day standard deviation is ≈ 11.0% for BPI and ≈ 9.5% for EW. A typical (one standard deviation) daily move is about ±2.0% for BPI and ±1.5% to 1.8% for EW.
+- **Market risk:** because of BPI's high persistence, a volatility shock would keep its risk high for weeks, which is important for VaR and position sizing. EW's volatility fades faster, but its fatter tails (shape ≈ 2.8) mean it is more likely to have rare, very large one-day drops like in Feb 2016, which σ alone does not show.
+- **Uncertainty:** these forecasts are estimates, not guarantees. They assume the 2016 to 2025 behavior continues, they cannot predict news (earnings, BSP rate decisions, market shocks), and they become less accurate further into the future.
+
 
 COMPARATIVE ANALYSIS
 
