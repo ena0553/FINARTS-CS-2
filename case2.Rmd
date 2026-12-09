@@ -99,9 +99,21 @@ research_flextable <- function(x) {
 }
 ```
 
+
+## I. Data Collection and Preparation
 CSV importing
 
 ```{r import}
+BPI_raw <- read_csv("BPI_raw.csv") |>
+  select(1:2) |>
+  setNames(c("date", "raw_price")) |>
+  mutate(date = as.character(mdy(date)))
+
+EW_raw <- read_csv("EW_raw.csv") |>
+  select(1:2) |>
+  setNames(c("date", "raw_price")) |>
+  mutate(date = as.character(mdy(date)))
+
 BPI_returns <- read_csv("BPI_returns.csv") |>
   select(1:2) |>
   setNames(c("date", "log_returns")) |>
@@ -115,6 +127,20 @@ EW_returns <- read_csv("EW_returns.csv") |>
 colnames(BPI_returns)
 colnames(EW_returns)
 
+```
+
+```{r}
+
+bind_rows(
+  BPI_raw |> mutate(series = "BPI"),
+  EW_raw  |> mutate(series = "EW")
+) |>
+  mutate(date = ymd(date)) |>        # ISO format -> Date
+  filter(!is.na(date), !is.na(raw_price)) |>
+  ggplot(aes(date, raw_price)) +
+  geom_line(linewidth = 0.3, color = "blue") +
+  facet_wrap(~series, ncol = 1, scales = "free_y") +
+  labs(x = NULL, y = "Raw price")
 ```
 
 Inner join on date
@@ -226,7 +252,7 @@ descriptive_table_joined |>
 ```
 
 
-## Stationarity tests
+### Stationarity tests
 
 - **ADF:** H0 = unit root (non-stationary). Reject H0 if p < 0.05.
 - **KPSS:** H0 = level stationary. Reject H0 if p < 0.05.
@@ -246,7 +272,7 @@ cobalt_kable(stat_tests)
 
 
 
-## ARIMA MODELLING
+## II. ARIMA Modelling
 
 ### A. Identify candidate models
 
@@ -389,7 +415,7 @@ cobalt_kable(diagnostics, digits = 4)
 
 
 
-## GARCH MODELLING
+## III. GARCH Modelling
 
 ### A. Investigate ARCH effects
 
@@ -690,7 +716,7 @@ bind_rows(recent, mutate(vol_fc, Type = "Forecast")) |>
 - **Market risk:** because of BPI's high persistence, a volatility shock would keep its risk high for weeks, which is important for VaR and position sizing. EW's volatility fades faster, but its fatter tails (shape ≈ 2.8) mean it is more likely to have rare, very large one-day drops like in Feb 2016, which σ alone does not show.
 - **Uncertainty:** these forecasts are estimates, not guarantees. They assume the 2016 to 2025 behavior continues, they cannot predict news (earnings, BSP rate decisions, market shocks), and they become less accurate further into the future.
 
-
+## IV. Comparative Analysis
 ```{r comp-comovement}
 rb <- series$BPI; re <- series$EW; n_obs <- length(rb)
 yrs   <- format(joined$date, "%Y")
