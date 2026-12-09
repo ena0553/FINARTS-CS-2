@@ -691,9 +691,122 @@ bind_rows(recent, mutate(vol_fc, Type = "Forecast")) |>
 - **Uncertainty:** these forecasts are estimates, not guarantees. They assume the 2016 to 2025 behavior continues, they cannot predict news (earnings, BSP rate decisions, market shocks), and they become less accurate further into the future.
 
 
-COMPARATIVE ANALYSIS
+```{r comp-comovement}
+rb <- series$BPI; re <- series$EW; n_obs <- length(rb)
+yrs   <- format(joined$date, "%Y")
+covid <- joined$date >= as.Date("2020-03-01") & joined$date <= as.Date("2020-06-30")
 
+tibble(
+  Measure = c("Pearson", "Spearman", "Pearson, 26 & 29 Feb 2016 removed",
+              "Pearson, Mar-Jun 2020", "Pearson, all other days (Feb 2016 removed)"),
+  Correlation = c(cor(rb, re), cor(rb, re, method = "spearman"),
+                  cor(rb[!feb16], re[!feb16]), cor(rb[covid], re[covid]),
+                  cor(rb[!covid & !feb16], re[!covid & !feb16])),
+  p_value = c(cor.test(rb, re)$p.value,
+              cor.test(rb, re, method = "spearman", exact = FALSE)$p.value,
+              cor.test(rb[!feb16], re[!feb16])$p.value, NA, NA)
+) |> cobalt_kable(digits = 4)
 
+# correlation by calendar year (Feb 2016 crash days removed)
+map_dbl(split(seq_len(n_obs), yrs), \(i) cor(rb[i][!feb16[i]], re[i][!feb16[i]])) |>
+  enframe("Year", "Correlation") |> cobalt_kable(digits = 3)
+
+roll_cor <- zoo::rollapply(cbind(rb, re), 60, \(x) cor(x[, 1], x[, 2]),
+                           by.column = FALSE, align = "right", fill = NA)
+tibble(date = joined$date, rc = roll_cor) |>
+  ggplot(aes(date, rc)) +
+  geom_line(color = "blue", linewidth = 0.4) +
+  geom_hline(yintercept = cor(rb[!feb16], re[!feb16]), linetype = "dashed") +
+  labs(title = "60-day rolling correlation of daily log returns, BPI vs East West",
+       subtitle = "Dashed line: full-sample correlation with Feb 2016 crash days removed",
+       x = NULL, y = "Correlation")
+
+vb <- as.numeric(sigma(final_garch$BPI)); ve <- as.numeric(sigma(final_garch$EW))
+tibble(`Corr. of conditional volatilities` = cor(vb, ve),
+       `Same, excluding 2016` = cor(vb[yrs != "2016"], ve[yrs != "2016"]),
+       `Share of days BPI vol > EW vol` = mean(vb > ve)) |> cobalt_kable(digits = 3)
+```
+
+- **Co-movement:** BPI and EW daily returns are only moderately correlated (≈ 0.23, or ≈ 0.26 without the Feb 2016 crash days), so most of each bank's daily movement comes from its own news, not a shared sector or market factor.
+- **Crisis behavior:** the correlation jumps to ≈ 0.70 in Mar to Jun 2020 (vs ≈ 0.16 on other days) and the 60-day rolling correlation peaks at ≈ 0.79 in April 2020. In every other year it stays between ≈ 0.08 and 0.20, so the diversification benefit of holding both banks mostly disappears in a market-wide crisis.
+- **Volatility link:** the two banks' conditional volatilities are only weakly related (≈ 0.07, or ≈ 0.28 excluding 2016), and BPI's volatility is higher than EW's on ≈ 57% of trading days.
+
+```{r comp-ic}
+# rugarch reports AIC/BIC divided by n, so ARIMA is put on the same scale
+ic_row <- function(nm, ll, k) tibble(Model = nm, LogLik = ll, Params = k,
+  AIC = (-2 * ll + 2 * k) / n_obs, BIC = (-2 * ll + log(n_obs) * k) / n_obs)
+bind_rows(
+  ic_row("BPI ARIMA(0,0,2)",          as.numeric(logLik(final_models$BPI)), length(coef(final_models$BPI)) + 1),
+  ic_row("BPI ARMA(0,2)-eGARCH-sstd", likelihood(final_garch$BPI),          length(coef(final_garch$BPI))),
+  ic_row("EW ARIMA(0,0,0)",           as.numeric(logLik(final_models$EW)),  length(coef(final_models$EW)) + 1),
+  ic_row("EW eGARCH-sstd",            likelihood(final_garch$EW),           length(coef(final_garch$EW)))
+) |> cobalt_kable(digits = 4)
+```
+
+- **Fit:** adding the eGARCH-sstd variance equation raises the log-likelihood by ≈ 256 for BPI and ≈ 718 for EW and lowers AIC and BIC for both banks. The gain is much larger for EW because the skewed Student-t errors absorb its extreme tail events.
+- **Meaning:** most of the improvement comes from modelling the changing variance and fat tails, not the mean, which matches the small predictable part of returns found in Section 3.
+
+```{r comp-var-backtest}
+z_q <- function(f, a) { cf <- coef(f); qdist("sstd", a, 0, 1, skew = cf["skew"], shape = cf["shape"]) }
+
+# in-sample: eGARCH-sstd VaR vs constant-variance ARIMA (normal) VaR
+bt_garch <- function(r, f, a) { t <- VaRTest(a, r, as.numeric(fitted(f)) + as.numeric(sigma(f)) * z_q(f, a))
+  c(t$expected.exceed, t$actual.exceed, t$uc.LRp, t$cc.LRp) }
+bt_arima <- function(r, m, a) { t <- VaRTest(a, r, as.numeric(fitted(m)) + qnorm(a) * sqrt(m$sigma2))
+  c(t$expected.exceed, t$actual.exceed, t$uc.LRp, t$cc.LRp) }
+insample <- expand_grid(Series = c("BPI", "EW"), Model = c("ARIMA (normal)", "eGARCH-sstd"), VaR = c(0.95, 0.99)) |>
+  mutate(res = pmap(list(Series, Model, VaR), \(s, m, v)
+    if (m == "eGARCH-sstd") bt_garch(series[[s]], final_garch[[s]], 1 - v)
+    else bt_arima(series[[s]], final_models[[s]], 1 - v))) |>
+  unnest_wider(res, names_sep = "_") |>
+  setNames(c("Series", "Model", "VaR", "Expected", "Actual", "Kupiec_p", "Christoffersen_p"))
+cobalt_kable(insample, digits = 4)
+
+# out-of-sample: last 500 days, refit every 50 days on an expanding window
+oos <- imap_dfr(final_garch, \(f, nm) {
+  rl <- ugarchroll(getspec(f), series[[nm]], n.start = n_obs - 500, refit.every = 50,
+                   refit.window = "recursive", solver = "hybrid",
+                   calculate.VaR = TRUE, VaR.alpha = c(0.01, 0.05))
+  d <- as.data.frame(rl, which = "VaR")
+  map_dfr(c(0.05, 0.01), \(a) { t <- VaRTest(a, d$realized, d[[paste0("alpha(", a * 100, "%)")]])
+    tibble(Series = nm, VaR = 1 - a, Expected = t$expected.exceed, Actual = t$actual.exceed,
+           Kupiec_p = t$uc.LRp, Christoffersen_p = t$cc.LRp) })
+})
+cobalt_kable(oos, digits = 4)
+```
+
+- **ARIMA with constant variance:** it underestimates extreme losses for BPI (36 breaches of the 99% VaR vs 24 expected, Kupiec p ≈ 0.03) and overstates ordinary risk for EW (66 breaches of the 95% VaR vs 122 expected, p < 0.001), because the Feb 2016 crash inflates EW's unconditional variance.
+- **eGARCH-sstd:** it passes both the Kupiec and Christoffersen tests at 95% and 99% for both banks in-sample (BPI 136/122 and 21/24, EW 133/122 and 23/24).
+- **Out-of-sample (12 Dec 2023 to 29 Dec 2025):** BPI is accurate (23/25 at 95%, 5/5 at 99%). EW passes at 99% (3/5) but is too conservative at 95% (14/25, p ≈ 0.014), since the fat tails estimated mostly from 2016 make its recent, calmer risk look larger than it was.
+
+```{r comp-forward-var}
+# 1-day-ahead VaR and expected shortfall (ES) from the 30 Dec 2025 forecast, PHP 1,000,000 position
+imap_dfr(final_garch, \(f, nm) {
+  fc <- ugarchforecast(f, n.ahead = 1); mu <- as.numeric(fitted(fc)); s <- as.numeric(sigma(fc))
+  cf <- coef(f)
+  es99 <- mu + s * mean(qdist("sstd", seq(1e-5, 0.01, length.out = 1000), 0, 1, skew = cf["skew"], shape = cf["shape"]))
+  v95 <- mu + s * z_q(f, 0.05); v99 <- mu + s * z_q(f, 0.01)
+  tibble(Series = nm, VaR95 = v95, VaR99 = v99, ES99 = es99,
+         VaR95_PHP = -(exp(v95) - 1) * 1e6, VaR99_PHP = -(exp(v99) - 1) * 1e6, ES99_PHP = -(exp(es99) - 1) * 1e6)
+}) |> cobalt_kable(digits = 4)
+```
+
+- **Next-day risk:** for a ₱1,000,000 position, the 99% VaR is ≈ ₱47,700 for BPI and ≈ ₱36,200 for EW, and the 99% expected shortfall is ≈ ₱65,800 and ≈ ₱56,500. BPI is the riskier position right now, which matches its higher 30-day volatility forecast.
+- **Tail risk:** EW's expected shortfall is ≈ 1.58 times its 99% VaR, compared with ≈ 1.39 for BPI, so when EW has a bad day, the loss tends to be much more extreme.
+
+```{r comp-risk-return}
+rr <- function(r) { p <- exp(cumsum(r))
+  tibble(Ann_return = mean(r) * 252, Ann_vol = sd(r) * sqrt(252),
+         Return_per_risk = mean(r) / sd(r) * sqrt(252), Worst_day = min(r), Best_day = max(r),
+         Days_below_minus5pct = sum(r < log(0.95)), Price_change_10y = exp(sum(r)) - 1,
+         Max_drawdown = min(p / cummax(p) - 1)) }
+bind_rows(BPI = rr(rb), EW = rr(re), `EW (Feb 2016 removed)` = rr(re[!feb16]), .id = "Series") |>
+  cobalt_kable(digits = 4)
+```
+
+- **Same risk, different reward:** both banks have an annualized volatility of ≈ 29.3%, but BPI's mean log return is ≈ 3.4% a year while EW's is ≈ −4.7% (≈ 0.8% without the Feb 2016 crash days). BPI's price rose ≈ 40% over the ten years, while EW's fell ≈ 36%.
+- **Downside:** EW had the worse single day (log return −0.42 vs −0.12) and the deeper maximum drawdown (≈ −76% vs ≈ −58%).
+- **Caveat:** these figures use closing prices only and leave out dividends, so they understate the total return to shareholders of both banks.
 
 
 
