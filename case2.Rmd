@@ -6,12 +6,13 @@ date: "`r Sys.Date()`"
 output:
   html_document:
     toc: true
-    toc_depth: 2
+    toc_depth: 3
     toc_float: true
     number_sections: false
+    code_folding: hide
   pdf_document:
     toc: true
-    toc_depth: 2
+    toc_depth: 3
     number_sections: false
     latex_engine: xelatex
 ---
@@ -27,7 +28,9 @@ knitr::opts_chunk$set(
   warning = FALSE,
   comment = "",
   fig.path = "04_Figures/generated-",
-  fig.align = "center"
+  fig.align = "center",
+  fig.width = 8,
+  fig.height = 4.5
 )
 
 options(xts.warn_dplyr_breaks_lag = FALSE)
@@ -65,37 +68,37 @@ flextable::set_flextable_defaults(
   }
 )
 
-cobalt_kable <- function(x, caption = NULL, digits = 4) {
-  is_knitting <- !is.null(knitr::opts_knit$get("rmarkdown.pandoc.to"))
-  if (!is_knitting) {
-    knitr::kable(
-      x, digits = digits, caption = caption,
-      format = "html",
-      table.attr = 'style="color:#FFFFFF !important; background-color:transparent !important;"'
-    )
-  } else if (knitr::is_html_output()) {
-    knitr::kable(
-      x, digits = digits, caption = caption,
-      format = "html",
-      table.attr = 'style="color:#222222 !important; background-color:transparent !important;"'
-    )
-  } else {
-    knitr::kable(
-      x, digits = digits, caption = caption,
-      format = "latex",
-      booktabs = FALSE
-    )
-  }
-}
+research_flextable <- function(x, digits = 4, caption = NULL) {
+  x <- as.data.frame(x)
+  ft <- flextable(x)
 
-research_flextable <- function(x) {
-  flextable(x) |>
+  # numbers: whole numbers (>= 1) shown without decimals, others to `digits` places
+  fmt <- function(v) {
+    ifelse(is.na(v), "",
+      ifelse(v == round(v) & abs(v) >= 1,
+             formatC(v, format = "f", digits = 0, big.mark = ","),
+             formatC(v, format = "f", digits = digits)))
+  }
+  num_cols <- names(x)[vapply(x, is.numeric, logical(1))]
+  if (length(num_cols) > 0) {
+    ft <- do.call(set_formatter, c(list(ft), setNames(rep(list(fmt), length(num_cols)), num_cols)))
+  }
+
+  ft <- ft |>
     theme_vanilla() |>
     bold(part = "header") |>
+    bg(part = "header", bg = "#E8EEF4") |>
     fontsize(size = 9.5, part = "all") |>
     align(align = "left", part = "all") |>
-    valign(valign = "center", part = "all") |>
-    autofit()
+    valign(valign = "center", part = "all")
+
+  if (nrow(x) >= 2) {
+    ft <- bg(ft, i = seq(2, nrow(x), by = 2), bg = "#F6F8FA", part = "body")
+  }
+  if (!is.null(caption)) {
+    ft <- set_caption(ft, caption = caption)
+  }
+  autofit(ft)
 }
 ```
 
@@ -165,15 +168,16 @@ joined <- sqldf("
   ORDER BY BPI_returns.date
 ")
 
-head(joined)
+head(joined) |> research_flextable(caption = "First six rows of the joined data")
 nrow(joined)
 dim(joined)
-view(joined)
+# view(joined)  # interactive viewer; commented out so the document knits
 ```
 ```{r}
 # Count NAs per column
 joined |>
-  summarise(across(everything(), ~ sum(is.na(.x))))
+  summarise(across(everything(), ~ sum(is.na(.x)))) |>
+  research_flextable(caption = "Missing values per column")
 
 joined <- joined |>
   drop_na()
@@ -247,7 +251,7 @@ descriptive_table_joined <- tibble(
 
 # Print the table using the custom research_flextable function defined in your YAML
 descriptive_table_joined |>
-  research_flextable()
+  research_flextable(caption = "Descriptive statistics of daily log returns")
 ```
 
 One of the primary highlights of the descriptive statistics is that the mean of both assets’ log returns are close to zero, and that both have a median log return of 0, meaning that most days did not move the price of each asset. Additionally, both assets have very similar standard deviations of around 0.0184, indicating similar overall risk. It is also worth noting that BPI is mildly negatively skewed, while East West is strongly negative, indicating that the distribution is affected by large moves downward. Lastly, East West also has a notably lower minimum than BPI, which explains the more extreme values it has for kurtosis, skewness, and range.
@@ -284,10 +288,7 @@ stat_tests <- map_dfr(series, \(x) {
 }, .id = "Series")
 
 stat_tests |>
-  flextable() |>
-  set_caption("Stationarity tests") |>
-  colformat_double(digits = 3) |>
-  autofit()
+  research_flextable(digits = 3, caption = "Stationarity tests")
 ```
 
 Both tests agree that the series is stationary for both the East West and BPI daily log returns. The ADF test returns a p-value of 0.01, which, combined with the strongly negative test statistics indicate that ADF strongly rejects its null hypothesis. KPSS, on the other hand, returns a p-value of 0.1 with small test statistic results, which indicates a failure to reject its null hypothesis. The data being stationary affirms its appropriateness as good data to use for time series analysis. It is also important to explain why the analysis focuses on returns instead of the raw stock prices. Stock prices tend to follow a trend and wander over time without returning to a fixed average, which makes them non-stationary. Their mean and variance change depending on the period being looked at, so applying ARIMA or GARCH models directly to prices could lead to misleading results, such as finding relationships that are not actually there. Taking the daily log returns removes this trend, since it only measures the change from one day to the next. As confirmed by the ADF and KPSS tests above, the resulting return series is stationary, which makes it suitable for the time-series models used in the following sections. Returns are also more meaningful from an investor's point of view, since they measure the gain or loss on an investment regardless of the stock's price level, which allows BPI and East West to be compared directly even though their share prices are different.
@@ -336,10 +337,10 @@ candidates <- map_dfr(names(series), \(nm) {
   })
 })
 
-cobalt_kable(candidates, digits = 3)
+research_flextable(candidates, digits = 3, caption = "ARIMA candidate models")
 ```
 
-**Automated search over all orders up to ARIMA(3,0,3)**
+#### Automated search over all orders up to ARIMA(3,0,3)
 
 ```{r arima-auto-search}
 # Checks that no order outside the candidate list does better
@@ -361,12 +362,12 @@ auto_search <- expand_grid(Series = names(series), IC = c("AICc", "BIC")) |>
 
 auto_search |>
   pivot_wider(names_from = IC, values_from = Best, names_prefix = "Best_") |>
-  cobalt_kable()
+  research_flextable(caption = "Best ARIMA order from automated search")
 ```
 
 The full search drops the insignificant mean but picks the same orders as the candidate table: AIC/AICc prefers AR(3) for BPI and AR(1) for EW, while BIC prefers ARMA(1,1) and white noise. The criteria disagree, so the final choice also weighs coefficient significance, Ljung–Box results, robustness and financial reasoning.
 
-**Selected models**
+#### Selected models
 
 ```{r arima-final}
 final_models <- list(
@@ -377,13 +378,13 @@ final_models <- list(
 candidates |>
   filter((Series == "BPI" & Model == "ARIMA(0,0,2)") |
          (Series == "EW"  & Model == "ARIMA(0,0,0)")) |>
-  cobalt_kable(digits = 3)
+  research_flextable(digits = 3, caption = "Selected ARIMA models")
 
 map_dfr(final_models, \(fit) tidy(coeftest(fit)), .id = "Series") |>
-  cobalt_kable(digits = 5)
+  research_flextable(digits = 5, caption = "Selected ARIMA model coefficients")
 ```
 
-**EW AR(1): full sample vs 26 and 29 Feb 2016 set to the mean**
+#### EW AR(1): full sample vs 26 and 29 Feb 2016 set to the mean
 
 ```{r arima-ew-outlier}
 # Replace the two Feb-2016 crash days with the mean of the other days
@@ -396,7 +397,7 @@ list(Original = series$EW, Adjusted = ew_adj) |>
     fit <- forecast::Arima(x, order = c(1, 0, 0), include.mean = TRUE)
     tidy(coeftest(fit))
   }, .id = "Sample") |>
-  cobalt_kable(digits = 5)
+  research_flextable(digits = 5, caption = "EW AR(1): full sample vs adjusted sample")
 ```
 
 - **BPI: ARIMA(0,0,2).** AR(1) and MA(1) leave autocorrelation. AR(3) and MA(3) gain under 2 AIC points but are 4–6 worse on BIC. MA(2) ties ARMA(1,1) on AIC and BIC (≈ 0.1 apart) and is chosen because it matches Part A and avoids partly cancelling AR/MA terms. ma1 ≈ −0.12 and ma2 ≈ −0.06 are significant; short-lived negative autocorrelation fits bid–ask bounce.
@@ -423,16 +424,13 @@ diagnostics <- map_dfr(final_models, \(fit) {
   )
 }, .id = "Series")
 
-cobalt_kable(diagnostics, digits = 4)
+research_flextable(diagnostics, digits = 4, caption = "ARIMA residual diagnostics")
 ```
 
 - **Serial correlation:** residual ACFs show only isolated marginal spikes (EW's lag-1 spike is the Feb-2016 effect from Part B), and Ljung–Box does not reject at 5% (BPI p = 0.349; EW borderline, p = 0.066).
 - **Non-normality:** the histograms are more peaked with fatter tails than the normal curve, and Jarque–Bera rejects for both. EW has a −0.42 log return (≈ −35%) on 26 Feb 2016.
 - **Changing variance:** volatility clusters in the residual plots, most visibly in March 2020 (around observation 1,020). The ARCH-LM test rejects for BPI but not EW; LB on absolute residuals, less sensitive to EW's extreme day, rejects for both.
 - **Conclusion:** both models capture the conditional mean, but the residuals are fat-tailed and show volatility clustering consistent with ARCH effects. ARIMA assumes constant variance, so a GARCH-type model is justified, with the direct ARCH evidence strongest for BPI.
-
-
-
 
 
 ## III. GARCH Modelling
@@ -457,7 +455,9 @@ for (nm in names(arima_resid)) {
 par(mfrow = c(1, 1))
 ```
 
-**ARCH-LM test** (12 lags) on the ARIMA residuals:
+#### ARCH-LM test
+
+(12 lags) on the ARIMA residuals:
 
 - **H0:** no ARCH effects (conditional variance is constant).
 - **H1:** ARCH effects are present.
@@ -481,7 +481,7 @@ arch_lm <- map_dfr(arch_inputs, \(e) {
 }, .id = "Series") |>
   mutate(Decision = if_else(p_value < 0.05, "Reject H0: ARCH effects", "Fail to reject H0"))
 
-cobalt_kable(arch_lm, digits = 4)
+research_flextable(arch_lm, digits = 4, caption = "ARCH-LM test results")
 ```
 
 - **BPI:** the test rejects H0 (p < 0.001). Large squared residuals cluster in 2016, March 2020 and 2022.
@@ -490,7 +490,7 @@ cobalt_kable(arch_lm, digits = 4)
 
 ### B. Estimate and compare GARCH-family models
 
-**Specification**
+#### Specification
 
 - **Mean equation:** same as the selected ARIMA models. BPI uses ARMA(0,2) with a constant and EW uses a constant only.
 
@@ -545,7 +545,7 @@ garch_fits <- map(set_names(names(series)), \(nm) {
 })
 ```
 
-**Model comparison table**
+#### Model comparison table
 
 ```{r garch-compare}
 # fit statistics, persistence, long-run volatility and quick diagnostics per model
@@ -569,12 +569,12 @@ garch_compare <- imap_dfr(garch_fits, \(fits, nm) {
   })
 })
 
-cobalt_kable(garch_compare, digits = 4)
+research_flextable(garch_compare, digits = 4, caption = "GARCH model comparison")
 ```
 
 `LR_vol` is the model's long-run daily volatility. `Nyblom_ok` is TRUE if the Nyblom parameter stability test does not reject at 5%.
 
-**Parameter estimates (robust standard errors)**
+#### Parameter estimates (robust standard errors)
 
 ```{r garch-coefs}
 garch_coefs <- imap_dfr(garch_fits, \(fits, nm) {
@@ -589,12 +589,12 @@ garch_coefs |>
   filter(!Parameter %in% c("mu", "ma1", "ma2")) |>
   mutate(Sig = case_when(p_value < 0.01 ~ "***", p_value < 0.05 ~ "**",
                          p_value < 0.10 ~ "*", TRUE ~ "")) |>
-  cobalt_kable(digits = 4)
+  research_flextable(digits = 4, caption = "GARCH parameter estimates")
 ```
 
 The mean terms (mu, ma1, ma2) are close to the Part II estimates. BPI's ma1 ≈ −0.15 and ma2 ≈ −0.08 are still significant, and mu is still insignificant for both.
 
-**Comparison and interpretation**
+#### Comparison and interpretation
 
 - **Convergence:** all eight models converged.
 - **Error distribution:** changing from normal to sstd lowers AIC by about 0.08 for BPI and 0.37 for EW, the biggest improvement among the models. The shape estimates (≈ 4.3 for BPI, ≈ 2.8 for EW) are low, which means fat tails, especially for EW. Skew is ≈ 1.02 to 1.05, so the errors are almost symmetric.
@@ -606,7 +606,7 @@ The mean terms (mu, ma1, ma2) are close to the Part II estimates. BPI's ma1 ≈ 
   - **EW:** α₁ ≈ 0.08 is not significant (p ≈ 0.11) and the GJR γ₁ is also insignificant, so there is no leverage effect. γ₁ ≈ 0.31 (p < 0.001) is large, so EW volatility reacts strongly to big moves in either direction.
 - **Persistence (eGARCH):** BPI's β₁ ≈ 0.987 gives a half-life of about 53 trading days (around two and a half months). EW's β₁ ≈ 0.883 gives a half-life of about 6 days, so EW volatility jumps on big moves but goes back down quickly.
 
-**Selected model: eGARCH(1,1) with skewed Student-t errors for both banks.**
+#### Selected model: eGARCH(1,1) with skewed Student-t errors for both banks
 
 - **BPI:** lowest AIC and BIC, significant sign and size terms, persistence below 1, a realistic long-run volatility, and the most stable parameters.
 - **EW:** eGARCH-sstd does not have the lowest AIC. sGARCH-sstd is slightly better on AIC, but its persistence is almost 1, its long-run volatility is unrealistic, and its forecast keeps rising, so it would give a misleading 30-day forecast. eGARCH-sstd has persistence below 1, a realistic long-run volatility, fat-tailed errors, and passes the residual checks in Part C. Using the same model for both banks also makes them easier to compare.
@@ -622,7 +622,7 @@ ew_robust <- map_dfr(c("sGARCH-sstd", "eGARCH-sstd"), \(model) {
          LB_z2_p = Box.test(z^2, lag = 10, type = "Ljung-Box")$p.value)
 })
 
-cobalt_kable(ew_robust, digits = 4)
+research_flextable(ew_robust, digits = 4, caption = "EW robustness check")
 ```
 
 With the Feb-2016 days adjusted, sGARCH-sstd still has persistence ≈ 0.999 and long-run volatility ≈ 14% per day, while eGARCH-sstd stays below 1 with a realistic long-run level. So choosing eGARCH for EW is not because of the outlier. The Ljung–Box test on its squared standardized residuals also passes here (p ≈ 0.07).
@@ -644,7 +644,9 @@ Volatility spikes in Feb 2016 (EW), March 2020 (both banks, COVID-19 lockdown) a
 
 ### C. Check diagnostics and forecast volatility
 
-**Diagnostics on standardized residuals** (z = ε / σ). For a good model, z should have no autocorrelation, z² should have no ARCH effects left, and the sign bias test should not reject.
+#### Diagnostics on standardized residuals
+
+(z = ε / σ). For a good model, z should have no autocorrelation, z² should have no ARCH effects left, and the sign bias test should not reject.
 
 ```{r garch-diagnostics}
 garch_diag <- imap_dfr(final_garch, \(f, nm) {
@@ -659,7 +661,7 @@ garch_diag <- imap_dfr(final_garch, \(f, nm) {
   )
 })
 
-cobalt_kable(garch_diag, digits = 4)
+research_flextable(garch_diag, digits = 4, caption = "eGARCH standardized-residual diagnostics")
 ```
 
 ```{r garch-diag-acf, fig.height=6}
@@ -678,7 +680,7 @@ par(mfrow = c(1, 1))
 - **Distribution:** the shape parameters are significant, which supports using fat-tailed errors.
 - **Conclusion:** eGARCH(1,1)-sstd is adequate for both banks.
 
-**30-trading-day volatility forecast**
+#### 30-trading-day volatility forecast
 
 The forecast shows the expected standard deviation (σ) of daily log returns for the next 30 trading days after 29 Dec 2025, the last date in the data. It tells how big daily price moves are expected to be, not whether prices go up or down. Annualized volatility = daily σ × √252.
 
@@ -697,7 +699,7 @@ vol_fc |>
   select(Series, Day, Daily_sigma) |>
   pivot_wider(names_from = Series, values_from = Daily_sigma, names_prefix = "Daily_sigma_") |>
   mutate(across(-Day, ~ percent(.x, accuracy = 0.01))) |>
-  cobalt_kable()
+  research_flextable(caption = "Forecast daily volatility by day")
 
 imap_dfr(final_garch, \(f, nm) {
   s <- filter(vol_fc, Series == nm)
@@ -711,7 +713,7 @@ imap_dfr(final_garch, \(f, nm) {
     Cum_30d_sigma    = percent(sqrt(sum(s$Daily_sigma^2)), accuracy = 0.1)
   )
 }) |>
-  cobalt_kable()
+  research_flextable(caption = "30-day volatility forecast summary")
 ```
 
 ```{r garch-forecast-plot}
@@ -751,11 +753,11 @@ tibble(
   p_value = c(cor.test(rb, re)$p.value,
               cor.test(rb, re, method = "spearman", exact = FALSE)$p.value,
               cor.test(rb[!feb16], re[!feb16])$p.value, NA, NA)
-) |> cobalt_kable(digits = 4)
+) |> research_flextable(digits = 4, caption = "Correlation of daily log returns")
 
 # correlation by calendar year (Feb 2016 crash days removed)
 map_dbl(split(seq_len(n_obs), yrs), \(i) cor(rb[i][!feb16[i]], re[i][!feb16[i]])) |>
-  enframe("Year", "Correlation") |> cobalt_kable(digits = 3)
+  enframe("Year", "Correlation") |> research_flextable(digits = 3, caption = "Correlation by calendar year")
 
 roll_cor <- zoo::rollapply(cbind(rb, re), 60, \(x) cor(x[, 1], x[, 2]),
                            by.column = FALSE, align = "right", fill = NA)
@@ -770,7 +772,7 @@ tibble(date = joined$date, rc = roll_cor) |>
 vb <- as.numeric(sigma(final_garch$BPI)); ve <- as.numeric(sigma(final_garch$EW))
 tibble(`Corr. of conditional volatilities` = cor(vb, ve),
        `Same, excluding 2016` = cor(vb[yrs != "2016"], ve[yrs != "2016"]),
-       `Share of days BPI vol > EW vol` = mean(vb > ve)) |> cobalt_kable(digits = 3)
+       `Share of days BPI vol > EW vol` = mean(vb > ve)) |> research_flextable(digits = 3, caption = "Conditional volatility comparison")
 ```
 
 - **Co-movement:** BPI and EW daily returns are only moderately correlated (≈ 0.23, or ≈ 0.26 without the Feb 2016 crash days), so most of each bank's daily movement comes from its own news, not a shared sector or market factor.
@@ -786,7 +788,7 @@ bind_rows(
   ic_row("BPI ARMA(0,2)-eGARCH-sstd", likelihood(final_garch$BPI),          length(coef(final_garch$BPI))),
   ic_row("EW ARIMA(0,0,0)",           as.numeric(logLik(final_models$EW)),  length(coef(final_models$EW)) + 1),
   ic_row("EW eGARCH-sstd",            likelihood(final_garch$EW),           length(coef(final_garch$EW)))
-) |> cobalt_kable(digits = 4)
+) |> research_flextable(digits = 4, caption = "ARIMA vs eGARCH model fit")
 ```
 
 - **Fit:** adding the eGARCH-sstd variance equation raises the log-likelihood by ≈ 256 for BPI and ≈ 718 for EW and lowers AIC and BIC for both banks. The gain is much larger for EW because the skewed Student-t errors absorb its extreme tail events.
@@ -806,7 +808,7 @@ insample <- expand_grid(Series = c("BPI", "EW"), Model = c("ARIMA (normal)", "eG
     else bt_arima(series[[s]], final_models[[s]], 1 - v))) |>
   unnest_wider(res, names_sep = "_") |>
   setNames(c("Series", "Model", "VaR", "Expected", "Actual", "Kupiec_p", "Christoffersen_p"))
-cobalt_kable(insample, digits = 4)
+research_flextable(insample, digits = 4, caption = "In-sample VaR backtest")
 
 # out-of-sample: last 500 days, refit every 50 days on an expanding window
 oos <- imap_dfr(final_garch, \(f, nm) {
@@ -818,7 +820,7 @@ oos <- imap_dfr(final_garch, \(f, nm) {
     tibble(Series = nm, VaR = 1 - a, Expected = t$expected.exceed, Actual = t$actual.exceed,
            Kupiec_p = t$uc.LRp, Christoffersen_p = t$cc.LRp) })
 })
-cobalt_kable(oos, digits = 4)
+research_flextable(oos, digits = 4, caption = "Out-of-sample VaR backtest")
 ```
 
 - **ARIMA with constant variance:** it underestimates extreme losses for BPI (36 breaches of the 99% VaR vs 24 expected, Kupiec p ≈ 0.03) and overstates ordinary risk for EW (66 breaches of the 95% VaR vs 122 expected, p < 0.001), because the Feb 2016 crash inflates EW's unconditional variance.
@@ -834,7 +836,7 @@ imap_dfr(final_garch, \(f, nm) {
   v95 <- mu + s * z_q(f, 0.05); v99 <- mu + s * z_q(f, 0.01)
   tibble(Series = nm, VaR95 = v95, VaR99 = v99, ES99 = es99,
          VaR95_PHP = -(exp(v95) - 1) * 1e6, VaR99_PHP = -(exp(v99) - 1) * 1e6, ES99_PHP = -(exp(es99) - 1) * 1e6)
-}) |> cobalt_kable(digits = 4)
+}) |> research_flextable(digits = 4, caption = "1-day-ahead VaR and expected shortfall (PHP 1,000,000 position)")
 ```
 
 - **Next-day risk:** for a ₱1,000,000 position, the 99% VaR is ≈ ₱47,700 for BPI and ≈ ₱36,200 for EW, and the 99% expected shortfall is ≈ ₱65,800 and ≈ ₱56,500. BPI is the riskier position right now, which matches its higher 30-day volatility forecast.
@@ -847,17 +849,11 @@ rr <- function(r) { p <- exp(cumsum(r))
          Days_below_minus5pct = sum(r < log(0.95)), Price_change_10y = exp(sum(r)) - 1,
          Max_drawdown = min(p / cummax(p) - 1)) }
 bind_rows(BPI = rr(rb), EW = rr(re), `EW (Feb 2016 removed)` = rr(re[!feb16]), .id = "Series") |>
-  cobalt_kable(digits = 4)
+  research_flextable(digits = 4, caption = "Risk and return summary")
 ```
 
 - **Same risk, different reward:** both banks have an annualized volatility of ≈ 29.3%, but BPI's mean log return is ≈ 3.4% a year while EW's is ≈ −4.7% (≈ 0.8% without the Feb 2016 crash days). BPI's price rose ≈ 40% over the ten years, while EW's fell ≈ 36%.
 - **Downside:** EW had the worse single day (log return −0.42 vs −0.12) and the deeper maximum drawdown (≈ −76% vs ≈ −58%).
 - **Caveat:** these figures use closing prices only and leave out dividends, so they understate the total return to shareholders of both banks.
-
-
-
-
-
-
 
 
