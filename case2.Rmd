@@ -101,7 +101,9 @@ research_flextable <- function(x) {
 
 
 ## I. Data Collection and Preparation
-CSV importing
+In order to create time-series models that utilize ARIMA and GARCH modelling, financial data for both BPI and East West were sourced from Investing.com. The data acquired encompasses the period of January 1, 2016 until December 31, 2025, covering 10 years of trading activity. The dataset contains, per trading day within the time period, the asset’s price, opening price for the day, highest price of the day, lowest price of the day, volume, and percentage change. For the purposes of time-series analysis, only the asset’s price is needed, and the rest of the columns are dropped in pre-processing.
+
+The `BPI_raw` and `EW_raw` files contain each asset's raw stock price for each trading date, while the `BPI_returns` and `EW_returns` files contain each asset's daily log returns per trading date. The daily log returns were pre-processed and computed outside of R in Google Sheets. Both assets have the same amount of rows, at 2444 trading days each.
 
 ```{r import}
 BPI_raw <- read_csv("BPI_raw.csv") |>
@@ -129,6 +131,12 @@ colnames(EW_returns)
 
 ```
 
+The raw price data of each asset is imported and their respective price series are plotted to gain an initial understanding of the data. However, to better model the day-to-day changes in the asset’s price, the daily log returns of each stock was used instead of the price or simple daily returns. Daily log returns are preferable over simple daily returns for time series analysis due to their additive nature.  The following formula was used:
+$$
+log\_return_n = ln\left(\frac{asset\_price_n}{asset\_price_{n-1}}\right)
+$$
+Where asset_price(n) is the stock’s current day price, and asset_price(n-1) is the stock’s previous day price. The `BPI_returns` and `EW_returns` columns contain the updated data.
+
 ```{r}
 
 bind_rows(
@@ -143,7 +151,7 @@ bind_rows(
   labs(x = NULL, y = "Raw price")
 ```
 
-Inner join on date
+To ensure a fair analysis of both assets’ performance, the two dataframes are combined using a SQL INNER JOIN using the date as a key, keeping only rows with dates both assets traded on. The join drops 0 rows, meaning that both assets share the same trading days. The resulting dataframe retains all 2,444 observations, however, due to necessitating the previous trading day’s data to compute for a return, the January 1, 2016 observation is simply N/A, and is therefore removed from the dataset. This brings the final observation count to 2443.
 
 
 ```{r join}
@@ -175,17 +183,8 @@ joined <- joined |> mutate(date = ymd(date))
 series <- list(BPI = joined$log_returns_BPI, EW = joined$log_returns_EW)
 ```
 
-Log return plots
-```{r plot}
-joined |>
-  pivot_longer(-date, names_to = "series", values_to = "log_return") |>
-  mutate(series = recode(series, log_returns_BPI = "BPI", log_returns_EW = "EW")) |>
-  ggplot(color = "blue", aes(date, log_return)) +
-  geom_line(linewidth = 0.3, color = "blue") +
-  facet_wrap(~series, ncol = 1) +
-  labs(x = NULL, y = "Log return")
-```
 
+To gain an initial numerical understanding of the daily log returns of each asset, descriptive statistics were computed as shown below.
 ```{r}
 joined_stats <- joined |>
   mutate(date = as.Date(date))
@@ -251,8 +250,25 @@ descriptive_table_joined |>
   research_flextable()
 ```
 
+One of the primary highlights of the descriptive statistics is that the mean of both assets’ log returns are close to zero, and that both have a median log return of 0, meaning that most days did not move the price of each asset. Additionally, both assets have very similar standard deviations of around 0.0184, indicating similar overall risk. It is also worth noting that BPI is mildly negatively skewed, while East West is strongly negative, indicating that the distribution is affected by large moves downward. Lastly, East West also has a notably lower minimum than BPI, which explains the more extreme values it has for kurtosis, skewness, and range.
+
+Numerical statistics alone cannot provide a proper understanding of the data, so visualizations of each asset’s daily log returns are also needed. We depict the plot of each asset’s daily log returns from 2016-2025, as seen below.
+
+```{r plot}
+joined |>
+  pivot_longer(-date, names_to = "series", values_to = "log_return") |>
+  mutate(series = recode(series, log_returns_BPI = "BPI", log_returns_EW = "EW")) |>
+  ggplot(color = "blue", aes(date, log_return)) +
+  geom_line(linewidth = 0.3, color = "blue") +
+  facet_wrap(~series, ncol = 1) +
+  labs(x = NULL, y = "Log return")
+```
+East West’s low minimum and extreme statistics in relation to BPI make a lot more sense after visualizing the log return plots. On February 26, 2016, the East West stock price had a daily log return of -0.42, this may be possibly attributed to a large sell-off that occurred when East West released disappointing 2015 financial results. However, despite that, both assets seem to have a similar pattern of co-movement, especially when their log returns become more erratic in 2020, most likely due to the COVID pandemic. This makes sense, considering that they are both in the banking industry.
+
 
 ### Stationarity tests
+Another relevant metric to evaluate regarding the data before performing time series analysis is checking its stationarity, or stability over time. This is done through the use of stationarity tests such as the Augmented Dickey-Fuller (ADF) and Kwiatkowski–Phillips–Schmidt–Shin (KPSS) tests, which assumes that the series is non-stationary and stationary, under their respective null hypotheses. If the series is stationary, then the ADF test will reject the null hypothesis, while the KPSS test does not reject it. The results of both tests are seen below.
+
 
 - **ADF:** H0 = unit root (non-stationary). Reject H0 if p < 0.05.
 - **KPSS:** H0 = level stationary. Reject H0 if p < 0.05.
@@ -267,10 +283,14 @@ stat_tests <- map_dfr(series, \(x) {
   )
 }, .id = "Series")
 
-cobalt_kable(stat_tests)
+stat_tests |>
+  flextable() |>
+  set_caption("Stationarity tests") |>
+  colformat_double(digits = 3) |>
+  autofit()
 ```
 
-
+Both tests agree that the series is stationary for both the East West and BPI daily log returns. The ADF test returns a p-value of 0.01, which, combined with the strongly negative test statistics indicate that ADF strongly rejects its null hypothesis. KPSS, on the other hand, returns a p-value of 0.1 with small test statistic results, which indicates a failure to reject its null hypothesis. The data being stationary affirms its appropriateness as good data to use for time series analysis. It is also important to explain why the analysis focuses on returns instead of the raw stock prices. Stock prices tend to follow a trend and wander over time without returning to a fixed average, which makes them non-stationary. Their mean and variance change depending on the period being looked at, so applying ARIMA or GARCH models directly to prices could lead to misleading results, such as finding relationships that are not actually there. Taking the daily log returns removes this trend, since it only measures the change from one day to the next. As confirmed by the ADF and KPSS tests above, the resulting return series is stationary, which makes it suitable for the time-series models used in the following sections. Returns are also more meaningful from an investor's point of view, since they measure the gain or loss on an investment regardless of the stock's price level, which allows BPI and East West to be compared directly even though their share prices are different.
 
 ## II. ARIMA Modelling
 
